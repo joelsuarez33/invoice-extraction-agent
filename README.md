@@ -5,7 +5,7 @@ Multi-model invoice extraction pipeline using LangChain tool abstraction with Ge
 ## Architecture
 ## Stack
 - LangChain @tool abstraction
-- Google Gemini 2.0 Flash
+- Google Gemini 2.5 Flash
 - Azure AI Document Intelligence (prebuilt-invoice)
 - Pydantic v2 structured output
 - python-dotenv config management
