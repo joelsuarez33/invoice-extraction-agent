@@ -1,0 +1,7 @@
+﻿langchain
+langchain-google-genai
+langchain-community
+google-genai
+azure-ai-documentintelligence
+python-dotenv
+pydantic
