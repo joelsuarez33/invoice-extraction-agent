@@ -1,86 +1,79 @@
-﻿from pathlib import Path
 import logging
-from langchain.tools import tool
-from azure.ai.documentintelligence import DocumentIntelligenceClient
-from azure.core.credentials import AzureKeyCredential
-from azure.core.exceptions import AzureError
+from pathlib import Path
 
 from config import DI_API_KEY, DI_ENDPOINT
+from schemas.invoice import FIELD_NAMES, ExtractionAttempt, InvoiceField
 
 logger = logging.getLogger(__name__)
 
-di_client = (
-    DocumentIntelligenceClient(
-        endpoint=DI_ENDPOINT,
-        credential=AzureKeyCredential(DI_API_KEY),
-    )
-    if DI_API_KEY and DI_ENDPOINT
-    else None
-)
-
+# prebuilt-invoice field -> our field. Currency is not its own field: it comes from InvoiceTotal.
 FIELD_MAP = {
-    "VendorName":    "vendor",
-    "VendorTaxId":   "tax_id",
-    "InvoiceId":     "document_number",
-    "InvoiceDate":   "document_date",
-    "DueDate":       "due_date",
-    "InvoiceTotal":  "total_amount",
+    "VendorName": "vendor",
+    "VendorTaxId": "tax_id",
+    "InvoiceId": "document_number",
+    "InvoiceDate": "document_date",
+    "DueDate": "due_date",
+    "InvoiceTotal": "total_amount",
     "PurchaseOrder": "purchase_order",
-    "CurrencyCode":  "currency",
 }
 
-@tool
-def extract_with_azure_di(pdf_path: str) -> dict:
-    """Fallback extraction using Azure Document Intelligence for low-confidence invoices."""
-    if not di_client:
-        return {"overall_confidence": 0.0, "error": "Azure DI client not configured", "fields": {}}
 
-    path = Path(pdf_path)
-    if not path.exists():
-        return {"overall_confidence": 0.0, "error": f"File not found: {pdf_path}", "fields": {}}
+def _client():
+    from azure.ai.documentintelligence import DocumentIntelligenceClient
 
+    if DI_API_KEY:
+        from azure.core.credentials import AzureKeyCredential
+
+        credential = AzureKeyCredential(DI_API_KEY)
+    else:
+        from azure.identity import DefaultAzureCredential
+
+        credential = DefaultAzureCredential()
+    return DocumentIntelligenceClient(endpoint=DI_ENDPOINT, credential=credential)
+
+
+def map_document_fields(doc_fields: dict) -> dict[str, InvoiceField]:
+    """Map Azure DI DocumentField objects to our fields, using typed values over raw content."""
+    fields = {name: InvoiceField() for name in FIELD_NAMES}
+    for di_key, ours in FIELD_MAP.items():
+        f = (doc_fields or {}).get(di_key)
+        if f is None:
+            continue
+        conf = float(getattr(f, "confidence", None) or 0.0)
+        currency = getattr(f, "value_currency", None)
+        if currency is not None:
+            fields[ours] = InvoiceField(value=float(currency.amount), confidence=conf)
+            code = getattr(currency, "currency_code", None)
+            if code:
+                fields["currency"] = InvoiceField(value=code, confidence=conf)
+            continue
+        d = getattr(f, "value_date", None)
+        if d is not None:
+            fields[ours] = InvoiceField(value=d.isoformat(), confidence=conf)
+            continue
+        val = getattr(f, "value_string", None) or getattr(f, "content", None)
+        fields[ours] = InvoiceField(value=val, confidence=conf)
+    return fields
+
+
+def extract_with_azure_di(pdf_path: Path) -> ExtractionAttempt:
+    if not DI_ENDPOINT:
+        return ExtractionAttempt(source="azure_di", error="DI_ENDPOINT not configured")
     try:
-        with open(path, "rb") as f:
-            poller = di_client.begin_analyze_document(
-                model_id="prebuilt-invoice",
-                body=f,
-                content_type="application/octet-stream",
+        with open(pdf_path, "rb") as fh:
+            poller = _client().begin_analyze_document(
+                "prebuilt-invoice", body=fh, content_type="application/octet-stream"
             )
-            result = poller.result()
-    except AzureError as ae:
-        logger.error(f"Azure API Error: {str(ae)}")
-        return {"overall_confidence": 0.0, "error": f"Azure failure: {str(ae)}", "fields": {}}
+        result = poller.result()
     except Exception as e:
-        logger.error(f"Unexpected error: {str(e)}")
-        return {"overall_confidence": 0.0, "error": str(e), "fields": {}}
+        logger.warning("Azure DI failed for %s: %s", pdf_path.name, type(e).__name__)
+        return ExtractionAttempt(source="azure_di", error=f"{type(e).__name__}: {e}")
 
-    doc = result.documents[0] if result.get("documents") else None
-    fields = {}
+    if not result.documents:
+        return ExtractionAttempt(source="azure_di", error="no invoice detected")
 
-    # Inicializar estructura vacía basada en FIELD_MAP
-    for our_key in FIELD_MAP.values():
-        fields[our_key] = {"value": None, "confidence": 0.0}
-
-    if doc and hasattr(doc, "fields") and doc.fields:
-        for di_key, our_key in FIELD_MAP.items():
-            field = doc.fields.get(di_key)
-            if field:
-                # El valor nativo está en .value (puede ser float, date, str, etc.)
-                # Si no existe, recurre a .content (texto crudo detectado)
-                val = getattr(field, "value", None) or getattr(field, "content", None)
-                conf = getattr(field, "confidence", 0.0)
-                
-                fields[our_key] = {
-                    "value": str(val) if val is not None else None, 
-                    "confidence": float(conf)
-                }
-
-    # Inserción de valores estáticos requeridos
-    fields["document_type"] = {"value": "FC", "confidence": 0.5}
-    fields["delivery_note"] = {"value": None, "confidence": 0.0}
-
-    # Calcular un promedio real de confianza de los campos extraídos (opcional, pero evita hardcodear 1.0)
-    valid_confidences = [f["confidence"] for f in fields.values() if f["confidence"] > 0.0]
-    overall_conf = sum(valid_confidences) / len(valid_confidences) if valid_confidences else 0.0
-
-    return {"overall_confidence": round(overall_conf, 2), "fields": fields}
+    doc = result.documents[0]
+    fields = map_document_fields(doc.fields)
+    scores = [f.confidence for f in fields.values() if f.value is not None]
+    overall = round(sum(scores) / len(scores), 2) if scores else 0.0
+    return ExtractionAttempt(source="azure_di", overall_confidence=overall, fields=fields)

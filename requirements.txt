@@ -1,7 +1,5 @@
-﻿langchain
-langchain-google-genai
-langchain-community
-google-genai
-azure-ai-documentintelligence
-python-dotenv
-pydantic
+google-genai>=1.0
+azure-ai-documentintelligence>=1.0
+azure-identity>=1.15
+python-dotenv>=1.0
+pydantic>=2.6
