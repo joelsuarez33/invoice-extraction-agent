@@ -1,42 +1,74 @@
-﻿from datetime import datetime
+"""Routing: Gemini first, Azure DI as fallback, deterministic validation as the gate."""
+
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
-from schemas.invoice import ExtractedInvoice, InvoiceField
-from tools.gemini_tool import extract_with_gemini
-from tools.azure_di_tool import extract_with_azure_di
+from agent.validation import parse_amount, validate
 from config import CONFIDENCE_THRESHOLD
+from schemas.invoice import ExtractedInvoice, ExtractionAttempt
+
+Extractor = Callable[[Path], ExtractionAttempt]
 
 
-def _build_invoice(raw: dict, file_name: str, source: str) -> ExtractedInvoice:
-    fields = raw.get("fields", {})
-    mapped = {k: InvoiceField(**v) for k, v in fields.items() if isinstance(v, dict)}
+def _values(attempt: ExtractionAttempt) -> dict:
+    return {name: f.value for name, f in attempt.fields.items()}
+
+
+def _passes(attempt: ExtractionAttempt, errors: list[str], threshold: float) -> bool:
+    return attempt.error is None and not errors and attempt.overall_confidence >= threshold
+
+
+def _to_invoice(file_name: str, attempt: ExtractionAttempt, status: str,
+                errors: list[str], extractor_errors: list[str]) -> ExtractedInvoice:
     return ExtractedInvoice(
         file_name=file_name,
-        source=source,
-        overall_confidence=raw.get("overall_confidence", 0.0),
-        received_at=datetime.now().isoformat(),
-        error=raw.get("error"),
-        **mapped,
+        source=attempt.source,
+        status=status,
+        overall_confidence=attempt.overall_confidence,
+        validation_errors=errors,
+        extractor_errors=extractor_errors,
+        processed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **attempt.fields,
     )
 
 
-def run_extraction_agent(pdf_path: Path) -> ExtractedInvoice:
+def run_extraction(
+    pdf_path: Path,
+    primary: Extractor,
+    fallback: Extractor,
+    threshold: float = CONFIDENCE_THRESHOLD,
+) -> ExtractedInvoice:
     name = pdf_path.name
-    print(f"\n-> {name}")
+    extractor_errors: list[str] = []
 
-    gemini_result = extract_with_gemini.invoke(str(pdf_path))
-    conf = gemini_result.get("overall_confidence", 0.0)
+    first = primary(pdf_path)
+    first_errors = validate(_values(first)) if first.error is None else []
+    if first.error:
+        extractor_errors.append(f"{first.source}: {first.error}")
+    if _passes(first, first_errors, threshold):
+        return _to_invoice(name, first, "accepted", [], extractor_errors)
 
-    if not gemini_result.get("error") and conf >= CONFIDENCE_THRESHOLD:
-        print(f"   Gemini  conf={conf:.2f}")
-        return _build_invoice(gemini_result, name, "gemini")
+    second = fallback(pdf_path)
+    second_errors = validate(_values(second)) if second.error is None else []
+    if second.error:
+        extractor_errors.append(f"{second.source}: {second.error}")
 
-    print(f"   Gemini conf={conf:.2f} below threshold -> Azure DI fallback")
-    di_result = extract_with_azure_di.invoke(str(pdf_path))
+    candidates = [
+        (a, e) for a, e in ((first, first_errors), (second, second_errors)) if a.error is None
+    ]
+    if not candidates:
+        return _to_invoice(name, ExtractionAttempt(source="none"), "failed",
+                           ["no_extractor_succeeded"], extractor_errors)
 
-    if di_result.get("error"):
-        print(f"   Azure DI error: {di_result['error']}")
-        return _build_invoice(gemini_result or {}, name, "gemini_low_conf")
+    best, best_errors = min(candidates, key=lambda c: (len(c[1]), -c[0].overall_confidence))
+    best_errors = list(best_errors)
 
-    print(f"   Azure DI completed")
-    return _build_invoice(di_result, name, "azure_di")
+    # Both extractors ran: a disagreement on the total is a review signal even if each looks valid.
+    if len(candidates) == 2:
+        t1, t2 = parse_amount(first.value("total_amount")), parse_amount(second.value("total_amount"))
+        if t1 is not None and t2 is not None and abs(t1 - t2) > 0.01:
+            best_errors.append("mismatch:total_amount_between_extractors")
+
+    status = "accepted" if _passes(best, best_errors, threshold) else "needs_review"
+    return _to_invoice(name, best, status, best_errors, extractor_errors)
